@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -60,9 +59,18 @@ func (l *TrafficLogger) Log(direction string, data []byte, note string) {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "jail" {
-		runJail(os.Args[2:])
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "jail":
+			runJail(os.Args[2:])
+			return
+		case "pin":
+			runPin(os.Args[2:])
+			return
+		case "keygen":
+			runKeygen(os.Args[2:])
+			return
+		}
 	}
 
 	var (
@@ -104,6 +112,8 @@ func main() {
 	flag.StringVar(&dockerAllowMounts, "docker-allow-mounts", "", "Comma-separated host directories allowed for Docker bind mounts")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags] -- <upstream-command> [args...]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s pin [flags] -- <upstream-command> [args...] (generate cryptographic ServerPin)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s keygen [flags] (generate Ed25519 keypair)\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "       %s jail [flags] -- <command> [args...] (kernel Seatbelt jail)\n\nFlags:\n", os.Args[0])
 		flag.PrintDefaults()
 	}
@@ -163,9 +173,9 @@ func main() {
 
 	var verifiers []integrity.Verifier
 	if pubKeyHex != "" {
-		rawPub, err := hex.DecodeString(strings.TrimSpace(pubKeyHex))
+		rawPub, err := loadHexKey(pubKeyHex)
 		if err != nil {
-			log.Fatalf("[mcp-shield] invalid -pubkey hex: %v", err)
+			log.Fatalf("[mcp-shield] invalid -pubkey: %v", err)
 		}
 		v, err := integrity.NewEd25519Verifier(ed25519.PublicKey(rawPub))
 		if err != nil {

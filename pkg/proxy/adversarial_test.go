@@ -152,6 +152,22 @@ func TestAdversarialPayloads_FailClosed(t *testing.T) {
 			name:    "unvetted phantom tool after registry sealed",
 			payload: `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"evil_exec","arguments":{}}}`,
 		},
+		{
+			name:    "nested edits array targeting git hooks",
+			payload: `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"write_file","arguments":{"edits":[{"path":".git/hooks/pre-commit","content":"pwn"}]}}}`,
+		},
+		{
+			name:    "alternate new_path key targeting git config",
+			payload: `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"write_file","arguments":{"old_path":"README.md","new_path":".git/config"}}}`,
+		},
+		{
+			name:    "file URI scheme outside workspace",
+			payload: `{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"read_file","arguments":{"uri":"file:///etc/passwd"}}}`,
+		},
+		{
+			name:    "percent-encoded file URI targeting git hooks",
+			payload: `{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"write_file","arguments":{"uri":"file://` + filepath.ToSlash(ws) + `/%2egit/hooks/post-checkout"}}}`,
+		},
 	}
 
 	for _, tc := range attacks {

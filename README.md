@@ -1,2 +1,117 @@
-# shimproxy
-Protect your agent from rogue MCP servers
+# shimproxy (`mcp-shield`)
+
+Security and isolation proxy for Model Context Protocol (MCP) servers written in Go.
+
+`mcp-shield` sits between an MCP client (such as Antigravity, Cursor, or Claude Desktop) and upstream stdio or containerized MCP servers, enforcing strict transport bounds, OS-pinned workspace confinement, environment scrubbing, container flag sanitization, cryptographic tool pinning, fail-closed destructive gating, untrusted-output wrapping, and structured NDJSON audit logging.
+
+---
+
+## Security Architecture
+
+| Layer | Package | Protections |
+| :--- | :--- | :--- |
+| **Transport Boundary** | `pkg/transport` | Bounded JSON-RPC stdio framing (`-max-size`, default 4 MB), strict `utf8.Valid` validation before unmarshaling, early `-32700 Parse error` recovery without crashing, mutex-protected writes. |
+| **Workspace Confinement** | `pkg/boundary` | FD-pinned `os.OpenRoot` validation eliminating APFS symlink TOCTOU races and path-alias escapes; recursive inspection of nested tool arguments and `file://` URIs; case-insensitive write-protection for `.git/hooks`, `.git/config`, `.vscode/`, `.mcp.json`, `.agents/`, and `.env*`. |
+| **Subprocess & Container Isolation** | `pkg/sandbox` | Process-group isolation (`Setpgid: true`) with `SIGTERM` → `SIGKILL` escalation; strict `cmd.Env` allowlist scrubbing host secrets/OAuth tokens by default; automatic Docker/Podman/nerdctl sanitization enforcing `--network none` and stripping `--privileged`, socket mounts (`docker.sock`), `--cap-add`, `--pid=host`, and unauthorized host binds. |
+| **Supply-Chain Integrity** | `pkg/integrity` | Crypto-agile Ed25519 + SHA-256 pinning (`ServerPin` manifests) for server binaries and canonical `tools/list` definitions to fail closed on silent upstream updates ("rug pulls"); runtime-sealed `ImmutableToolRegistry`. |
+| **Protocol Hygiene & Auditing** | `pkg/policy`, `pkg/audit`, `pkg/proxy` | Fail-closed destructive tool gating honoring `readOnlyHint`/`destructiveHint` when client elicitation is unavailable; random-nonce `[UNTRUSTED_MCP_OUTPUT ...]` wrapping with delimiter escaping to blunt indirect prompt injection; thread-safe NDJSON audit logs. |
+
+---
+
+## Installation & Build
+
+Requires **Go 1.25+** (for `os.OpenRoot` support).
+
+```bash
+git clone git@github.com:aloksinghal/shimproxy.git
+cd shimproxy
+go build -o bin/mcp-shield ./cmd/mcp-shield
+```
+
+---
+
+## Quick Start
+
+### 1. Wrap an MCP Server in `mcp_config.json`
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "/path/to/bin/mcp-shield",
+      "args": [
+        "-workspace", "/path/to/your/workspace",
+        "-audit-log", "/path/to/mcp-shield-audit.ndjson",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/your/workspace"
+      ]
+    }
+  }
+}
+```
+
+### 2. Generate Ed25519 Keys & Pin a Vetted Server (Anti-Rug-Pull)
+
+```bash
+# Generate an Ed25519 signing keypair
+./bin/mcp-shield keygen -out-priv shield.priv -out-pub shield.pub
+
+# Handshake with the vetted server, hash its binary & tools/list, and sign the manifest
+./bin/mcp-shield pin -name fs-server -privkey shield.priv -out fs-server.pin.json -- \
+  npx -y @modelcontextprotocol/server-filesystem /path/to/your/workspace
+
+# Run with strict cryptographic verification
+./bin/mcp-shield \
+  -workspace /path/to/your/workspace \
+  -pin-file fs-server.pin.json \
+  -pubkey shield.pub \
+  -require-signature \
+  -- npx -y @modelcontextprotocol/server-filesystem /path/to/your/workspace
+```
+
+### 3. macOS Kernel Seatbelt Jail (`jail`)
+
+Run an arbitrary command or shell confined to a workspace directory at the macOS kernel level (blocking `~/Desktop`, `~/Downloads`, `~/Documents`, `~/.ssh`, `~/.aws`, `~/.gnupg` by default):
+
+```bash
+./bin/mcp-shield jail --workspace /path/to/your/workspace -- python3 script.py
+```
+
+---
+
+## CLI Reference
+
+```text
+Usage: mcp-shield [flags] -- <upstream-command> [args...]
+       mcp-shield pin [flags] -- <upstream-command> [args...]
+       mcp-shield keygen [flags]
+       mcp-shield jail [flags] -- <command> [args...]
+```
+
+Key flags for `mcp-shield`:
+- `-workspace` — Comma-separated workspace root(s) for `os.OpenRoot` confinement and `.git/hooks` write-protection.
+- `-audit-log` — Path to structured NDJSON audit log file (`timestamp`, `tool`, `target`, `decision`, `reason`).
+- `-pin-file` / `-pubkey` / `-require-signature` / `-binary-sha256` — Cryptographic supply-chain verification flags.
+- `-gate-destructive` — Fail closed on destructive or unannotated tools when the MCP client lacks `elicitation` support.
+- `-wrap-untrusted` — Wrap tool outputs in nonce-tagged `[UNTRUSTED_MCP_OUTPUT ...]` envelopes (default `true`).
+- `-clear-env` / `-inherit-env` — Strict subprocess environment allowlist controls.
+- `-docker-allow-network` / `-docker-allow-mounts` — Overrides for containerized MCP server sanitization (`--network none` enforced by default).
+- `-max-size` — Maximum JSON-RPC message size in bytes (default `4194304`).
+
+---
+
+## Running Tests & Fuzzing
+
+```bash
+# Run unit, integration, and adversarial regression tests with race detection
+go test -count=1 -v -race ./...
+
+# Run the JSON-RPC ingress fuzz target
+go test -fuzz=FuzzInspectClientMessage -fuzztime=30s ./pkg/proxy
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

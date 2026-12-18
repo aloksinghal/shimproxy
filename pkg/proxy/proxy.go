@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -303,26 +304,93 @@ func extractTargets(argsRaw json.RawMessage) []string {
 	if len(argsRaw) == 0 {
 		return nil
 	}
-	var args map[string]any
-	if err := json.Unmarshal(argsRaw, &args); err != nil {
+	var root any
+	if err := json.Unmarshal(argsRaw, &root); err != nil {
 		return nil
 	}
 
-	keys := []string{"path", "file_path", "filepath", "target", "source", "destination", "dest", "directory", "dir"}
 	var targets []string
-	for _, k := range keys {
-		if v, ok := args[k].(string); ok && v != "" {
-			targets = append(targets, v)
-		}
-	}
-	if paths, ok := args["paths"].([]any); ok {
-		for _, item := range paths {
-			if s, ok := item.(string); ok && s != "" {
-				targets = append(targets, s)
-			}
-		}
-	}
+	seen := make(map[string]bool)
+	collectTargets(root, "", false, 0, &targets, seen)
 	return targets
+}
+
+var pathScalarKeys = map[string]bool{
+	"path":        true,
+	"file_path":   true,
+	"filepath":    true,
+	"target":      true,
+	"source":      true,
+	"src":         true,
+	"destination": true,
+	"dest":        true,
+	"directory":   true,
+	"dir":         true,
+	"old_path":    true,
+	"new_path":    true,
+	"file":        true,
+	"location":    true,
+	"root":        true,
+	"uri":         true,
+	"url":         true,
+}
+
+var pathArrayKeys = map[string]bool{
+	"paths":       true,
+	"files":       true,
+	"targets":     true,
+	"directories": true,
+}
+
+func collectTargets(val any, key string, inPathArray bool, depth int, out *[]string, seen map[string]bool) {
+	if depth > 16 || val == nil {
+		return
+	}
+
+	switch typed := val.(type) {
+	case map[string]any:
+		for k, v := range typed {
+			lowerKey := strings.ToLower(k)
+			collectTargets(v, lowerKey, pathArrayKeys[lowerKey], depth+1, out, seen)
+		}
+	case []any:
+		for _, item := range typed {
+			collectTargets(item, key, inPathArray, depth+1, out, seen)
+		}
+	case string:
+		if typed == "" {
+			return
+		}
+		if !pathScalarKeys[key] && !inPathArray {
+			return
+		}
+		normalized, ok := normalizeTargetValue(typed, key == "uri" || key == "url")
+		if !ok || seen[normalized] {
+			return
+		}
+		seen[normalized] = true
+		*out = append(*out, normalized)
+	}
+}
+
+func normalizeTargetValue(raw string, isURIKey bool) (string, bool) {
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "file://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			// Fail closed on malformed file:// URI by passing raw string for boundary rejection
+			return raw, true
+		}
+		if u.Path == "" {
+			return raw, true
+		}
+		return u.Path, true
+	}
+	if isURIKey && strings.Contains(raw, "://") {
+		// Non-file scheme URI (e.g. https://) is not a local filesystem path
+		return "", false
+	}
+	return raw, true
 }
 
 func inferOperation(toolName string, def integrity.ToolDefinition) boundary.Operation {
