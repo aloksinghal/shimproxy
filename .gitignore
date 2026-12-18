@@ -1,0 +1,19 @@
+# Binaries and build artifacts
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go workspace / coverage
+coverage.out
+
+# Local agent settings & logs
+.agents/
+*.log
+*.ndjson
+
+# OS files
+.DS_Store

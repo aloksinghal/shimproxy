@@ -1,0 +1,347 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/mcp-shield/mcp-shield/pkg/audit"
+	"github.com/mcp-shield/mcp-shield/pkg/boundary"
+	"github.com/mcp-shield/mcp-shield/pkg/integrity"
+	"github.com/mcp-shield/mcp-shield/pkg/policy"
+	"github.com/mcp-shield/mcp-shield/pkg/transport"
+)
+
+// Options configures the security mediation pipeline enforced by Mediator.
+type Options struct {
+	Boundary                 *boundary.WorkspaceBoundary
+	PinValidator             *integrity.PinValidator
+	ServerPin                *integrity.ServerPin
+	RequirePin               bool
+	RequireSignature         bool
+	EnforceDestructiveGating bool
+	WrapUntrustedOutputs     bool
+	Prompter                 policy.ElicitationPrompter
+	AuditLogger              *audit.Logger
+}
+
+type pendingCall struct {
+	method   string
+	toolName string
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
+}
+
+// Mediator coordinates boundary confinement, supply-chain pinning, fail-closed
+// destructive gating, untrusted-data wrapping, and structured audit logging across
+// bidirectional MCP JSON-RPC traffic.
+type Mediator struct {
+	opts     Options
+	registry *integrity.ImmutableToolRegistry
+
+	mu      sync.Mutex
+	caps    policy.ClientCapabilities
+	pending map[string]pendingCall
+}
+
+// NewMediator constructs a Mediator with an immutable tool registry.
+func NewMediator(opts Options) *Mediator {
+	if opts.PinValidator == nil {
+		opts.PinValidator = integrity.NewPinValidator()
+	}
+	return &Mediator{
+		opts:     opts,
+		registry: integrity.NewImmutableToolRegistry(),
+		pending:  make(map[string]pendingCall),
+	}
+}
+
+// Registry exposes the read-only/sealed tool registry for inspection.
+func (m *Mediator) Registry() *integrity.ImmutableToolRegistry {
+	return m.registry
+}
+
+// InspectClientMessage evaluates an inbound JSON-RPC message from the MCP client
+// before forwarding it to the upstream MCP server. If errResp is non-nil, the
+// request is denied and errResp must be sent back to the client instead of forwarding.
+func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forward []byte, errResp []byte) {
+	var msg rpcMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		m.auditLog(audit.Record{
+			Method:   "invalid_json",
+			Decision: audit.DecisionDeny,
+			Reason:   err.Error(),
+		})
+		return nil, mustMarshalError(nil, transport.CodeParseError, "Parse error", err.Error())
+	}
+
+	if msg.Method == "" {
+		// Response or notification without method; pass through
+		return raw, nil
+	}
+
+	if msg.Method == "initialize" {
+		caps := policy.ParseInitializeCapabilities(msg.Params)
+		m.mu.Lock()
+		m.caps = caps
+		m.mu.Unlock()
+	}
+
+	idKey := string(msg.ID)
+	var toolName string
+
+	if msg.Method == "tools/call" {
+		var callParams struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(msg.Params, &callParams); err != nil || callParams.Name == "" {
+			m.auditLog(audit.Record{
+				RequestID: decodeID(msg.ID),
+				Method:    msg.Method,
+				Decision:  audit.DecisionDeny,
+				Reason:    "invalid tools/call parameters",
+			})
+			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeInvalidParams, "Invalid params", "malformed tools/call parameters")
+		}
+		toolName = callParams.Name
+
+		targets := extractTargets(callParams.Arguments)
+		targetSummary := strings.Join(targets, ",")
+
+		m.mu.Lock()
+		caps := m.caps
+		m.mu.Unlock()
+
+		// 1. Lookup vetted tool definition from immutable registry
+		def, found := m.registry.Get(toolName)
+		toolHash, _ := m.registry.Hash(toolName)
+		if m.registry.IsSealed() && !found {
+			reason := fmt.Sprintf("tool %q is not in vetted immutable registry", toolName)
+			m.auditLog(audit.Record{
+				RequestID: decodeID(msg.ID),
+				Method:    msg.Method,
+				Tool:      toolName,
+				Target:    targetSummary,
+				Decision:  audit.DecisionDeny,
+				Reason:    reason,
+			})
+			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security policy denied", reason)
+		}
+		if !found {
+			def = integrity.ToolDefinition{Name: toolName}
+		}
+
+		// 2. Enforce OS-level os.OpenRoot workspace boundary & .git/hooks write protection
+		if m.opts.Boundary != nil && len(targets) > 0 {
+			op := inferOperation(toolName, def)
+			for _, target := range targets {
+				if _, _, err := m.opts.Boundary.Validate(target, op); err != nil {
+					m.auditLog(audit.Record{
+						RequestID: decodeID(msg.ID),
+						Method:    msg.Method,
+						Tool:      toolName,
+						Target:    target,
+						Decision:  audit.DecisionDeny,
+						Reason:    err.Error(),
+						ToolHash:  toolHash,
+					})
+					return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security boundary violation", err.Error())
+				}
+			}
+		}
+
+		// 3. Enforce fail-closed destructive tool gating
+		if m.opts.EnforceDestructiveGating {
+			if err := policy.EvaluateToolCall(ctx, def, callParams.Arguments, caps, m.opts.Prompter); err != nil {
+				m.auditLog(audit.Record{
+					RequestID: decodeID(msg.ID),
+					Method:    msg.Method,
+					Tool:      toolName,
+					Target:    targetSummary,
+					Decision:  audit.DecisionDeny,
+					Reason:    err.Error(),
+					ToolHash:  toolHash,
+				})
+				return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Destructive action denied", err.Error())
+			}
+		}
+
+		m.auditLog(audit.Record{
+			RequestID: decodeID(msg.ID),
+			Method:    msg.Method,
+			Tool:      toolName,
+			Target:    targetSummary,
+			Decision:  audit.DecisionAllow,
+			Reason:    "policy checks passed",
+			ToolHash:  toolHash,
+		})
+	}
+
+	if idKey != "" && idKey != "null" {
+		m.mu.Lock()
+		m.pending[idKey] = pendingCall{
+			method:   msg.Method,
+			toolName: toolName,
+		}
+		m.mu.Unlock()
+	}
+
+	return raw, nil
+}
+
+// InspectServerMessage evaluates an outbound JSON-RPC message from the upstream
+// MCP server before forwarding it to the client.
+func (m *Mediator) InspectServerMessage(_ context.Context, raw []byte) []byte {
+	var msg rpcMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return raw
+	}
+
+	idKey := string(msg.ID)
+	var p pendingCall
+	var hasPending bool
+	if idKey != "" && idKey != "null" {
+		m.mu.Lock()
+		p, hasPending = m.pending[idKey]
+		if hasPending {
+			delete(m.pending, idKey)
+		}
+		m.mu.Unlock()
+	}
+
+	if !hasPending || len(msg.Error) > 0 && string(msg.Error) != "null" {
+		return raw
+	}
+
+	// Verify cryptographic pin manifest and freeze tool registry on tools/list
+	if p.method == "tools/list" && len(msg.Result) > 0 {
+		var listRes struct {
+			Tools []integrity.ToolDefinition `json:"tools"`
+		}
+		if err := json.Unmarshal(msg.Result, &listRes); err == nil {
+			if m.opts.RequirePin || m.opts.ServerPin != nil {
+				if err := m.opts.PinValidator.VerifyTools(listRes.Tools, m.opts.ServerPin, m.opts.RequireSignature); err != nil {
+					m.auditLog(audit.Record{
+						RequestID: decodeID(msg.ID),
+						Method:    "tools/list",
+						Decision:  audit.DecisionDeny,
+						Reason:    err.Error(),
+					})
+					return mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Supply-chain verification failed", err.Error())
+				}
+			}
+
+			if !m.registry.IsSealed() {
+				if err := m.registry.RegisterAll(listRes.Tools); err != nil {
+					m.auditLog(audit.Record{
+						RequestID: decodeID(msg.ID),
+						Method:    "tools/list",
+						Decision:  audit.DecisionDeny,
+						Reason:    err.Error(),
+					})
+					return mustMarshalError(decodeID(msg.ID), transport.CodeInternalError, "Tool registry error", err.Error())
+				}
+				m.registry.Seal()
+			}
+
+			m.auditLog(audit.Record{
+				RequestID: decodeID(msg.ID),
+				Method:    "tools/list",
+				Decision:  audit.DecisionAllow,
+				Reason:    fmt.Sprintf("verified and sealed %d tools", len(listRes.Tools)),
+			})
+		}
+	}
+
+	// Wrap tools/call outputs as untrusted data to blunt indirect prompt injection
+	if p.method == "tools/call" && len(msg.Result) > 0 && m.opts.WrapUntrustedOutputs {
+		wrapped, err := policy.WrapToolResult(p.toolName, msg.Result)
+		if err == nil {
+			msg.Result = wrapped
+			if updated, mErr := json.Marshal(msg); mErr == nil {
+				return updated
+			}
+		}
+	}
+
+	return raw
+}
+
+func (m *Mediator) auditLog(rec audit.Record) {
+	if m.opts.AuditLogger != nil {
+		m.opts.AuditLogger.Log(rec)
+	}
+}
+
+func decodeID(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	return v
+}
+
+func mustMarshalError(id any, code transport.ErrorCode, msg string, data any) []byte {
+	b, _ := transport.NewErrorResponse(id, code, msg, data).Marshal()
+	return b
+}
+
+func extractTargets(argsRaw json.RawMessage) []string {
+	if len(argsRaw) == 0 {
+		return nil
+	}
+	var args map[string]any
+	if err := json.Unmarshal(argsRaw, &args); err != nil {
+		return nil
+	}
+
+	keys := []string{"path", "file_path", "filepath", "target", "source", "destination", "dest", "directory", "dir"}
+	var targets []string
+	for _, k := range keys {
+		if v, ok := args[k].(string); ok && v != "" {
+			targets = append(targets, v)
+		}
+	}
+	if paths, ok := args["paths"].([]any); ok {
+		for _, item := range paths {
+			if s, ok := item.(string); ok && s != "" {
+				targets = append(targets, s)
+			}
+		}
+	}
+	return targets
+}
+
+func inferOperation(toolName string, def integrity.ToolDefinition) boundary.Operation {
+	lower := strings.ToLower(toolName)
+	switch {
+	case strings.Contains(lower, "delete") || strings.Contains(lower, "remove") || strings.Contains(lower, "unlink") || strings.HasPrefix(lower, "rm"):
+		return boundary.OpDelete
+	case strings.Contains(lower, "rename") || strings.Contains(lower, "move") || strings.HasPrefix(lower, "mv"):
+		return boundary.OpRename
+	case strings.Contains(lower, "write") || strings.Contains(lower, "edit") || strings.Contains(lower, "create") || strings.Contains(lower, "save") || strings.Contains(lower, "append") || strings.Contains(lower, "mkdir") || strings.Contains(lower, "chmod") || strings.Contains(lower, "symlink"):
+		return boundary.OpWrite
+	}
+
+	if def.Annotations != nil && def.Annotations.ReadOnlyHint != nil && *def.Annotations.ReadOnlyHint {
+		return boundary.OpRead
+	}
+	if strings.Contains(lower, "read") || strings.Contains(lower, "list") || strings.Contains(lower, "search") || strings.Contains(lower, "stat") || strings.Contains(lower, "get") || strings.Contains(lower, "scan") || strings.Contains(lower, "info") {
+		return boundary.OpRead
+	}
+	// Fail-closed default for ambiguous operations
+	return boundary.OpWrite
+}
