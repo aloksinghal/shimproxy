@@ -5,7 +5,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/mcp-shield/mcp-shield/pkg/transport"
+	"github.com/aloksinghal/shimproxy/pkg/transport"
 )
 
 // DefaultAllowedEnvVars is the strict minimal environment allowlist passed to

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
 )
 
 var (

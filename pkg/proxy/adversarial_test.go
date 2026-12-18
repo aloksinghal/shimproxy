@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mcp-shield/mcp-shield/pkg/boundary"
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/boundary"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
 )
 
 func TestAdversarialPayloads_FailClosed(t *testing.T) {

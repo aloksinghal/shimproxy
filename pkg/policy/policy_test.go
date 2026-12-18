@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
 )
 
 func boolPtr(b bool) *bool { return &b }

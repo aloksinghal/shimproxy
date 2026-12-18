@@ -8,11 +8,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mcp-shield/mcp-shield/pkg/audit"
-	"github.com/mcp-shield/mcp-shield/pkg/boundary"
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
-	"github.com/mcp-shield/mcp-shield/pkg/policy"
-	"github.com/mcp-shield/mcp-shield/pkg/transport"
+	"github.com/aloksinghal/shimproxy/pkg/audit"
+	"github.com/aloksinghal/shimproxy/pkg/boundary"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/policy"
+	"github.com/aloksinghal/shimproxy/pkg/transport"
 )
 
 // Options configures the security mediation pipeline enforced by Mediator.

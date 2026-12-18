@@ -18,12 +18,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mcp-shield/mcp-shield/pkg/audit"
-	"github.com/mcp-shield/mcp-shield/pkg/boundary"
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
-	"github.com/mcp-shield/mcp-shield/pkg/proxy"
-	"github.com/mcp-shield/mcp-shield/pkg/sandbox"
-	"github.com/mcp-shield/mcp-shield/pkg/transport"
+	"github.com/aloksinghal/shimproxy/pkg/audit"
+	"github.com/aloksinghal/shimproxy/pkg/boundary"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/proxy"
+	"github.com/aloksinghal/shimproxy/pkg/sandbox"
+	"github.com/aloksinghal/shimproxy/pkg/transport"
 )
 
 type TrafficLogger struct {

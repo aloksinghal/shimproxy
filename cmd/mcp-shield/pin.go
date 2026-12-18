@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
-	"github.com/mcp-shield/mcp-shield/pkg/sandbox"
-	"github.com/mcp-shield/mcp-shield/pkg/transport"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/sandbox"
+	"github.com/aloksinghal/shimproxy/pkg/transport"
 )
 
 func loadHexKey(value string) ([]byte, error) {

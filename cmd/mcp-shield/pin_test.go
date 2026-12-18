@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mcp-shield/mcp-shield/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/integrity"
 )
 
 func TestGeneratePinForServer_AndVerify(t *testing.T) {

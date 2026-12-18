@@ -1,0 +1,41 @@
+version: 2
+
+project_name: shimproxy
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: mcp-shield
+    main: ./cmd/mcp-shield
+    binary: mcp-shield
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "mcp-shield_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"

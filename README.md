@@ -23,6 +23,10 @@ Security and isolation proxy for Model Context Protocol (MCP) servers written in
 Requires **Go 1.25+** (for `os.OpenRoot` support).
 
 ```bash
+# Install directly via Go
+go install github.com/aloksinghal/shimproxy/cmd/mcp-shield@latest
+
+# Or clone and build locally
 git clone git@github.com:aloksinghal/shimproxy.git
 cd shimproxy
 go build -o bin/mcp-shield ./cmd/mcp-shield
@@ -109,6 +113,15 @@ go test -count=1 -v -race ./...
 # Run the JSON-RPC ingress fuzz target
 go test -fuzz=FuzzInspectClientMessage -fuzztime=30s ./pkg/proxy
 ```
+
+---
+
+## Current Scope & Limitations (`v0.1.0`)
+
+- **Stdio transport only**: Streamable HTTP proxying is not yet implemented.
+- **macOS Seatbelt `jail`**: `mcp-shield jail` uses macOS `sandbox-exec`; Linux/Windows fall back to stubbed `ApplySeatbelt` errors.
+- **Destructive gating (`-gate-destructive`)**: Fails closed on destructive or unannotated tools whenever the MCP client lacks `elicitation` support; live `elicitation/create` prompt forwarding in `cmd/mcp-shield` is not yet wired.
+- **Container resource limits**: `MemoryLimitBytes`, `CPUShares`, and `ReadOnlyRootfs` fields on `sandbox.Config` are reserved for future Linux cgroup/container driver integration.
 
 ---
 
