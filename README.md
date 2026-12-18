@@ -1,5 +1,9 @@
 # shimproxy (`mcp-shield`)
 
+[![CI](https://github.com/aloksinghal/shimproxy/actions/workflows/ci.yml/badge.svg)](https://github.com/aloksinghal/shimproxy/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/aloksinghal/shimproxy.svg)](https://pkg.go.dev/github.com/aloksinghal/shimproxy)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Security and isolation proxy for Model Context Protocol (MCP) servers written in Go.
 
 `mcp-shield` sits between an MCP client (such as Antigravity, Cursor, or Claude Desktop) and upstream stdio or containerized MCP servers, enforcing strict transport bounds, OS-pinned workspace confinement, environment scrubbing, container flag sanitization, cryptographic tool pinning, fail-closed destructive gating, untrusted-output wrapping, and structured NDJSON audit logging.
@@ -124,6 +128,10 @@ go test -fuzz=FuzzInspectClientMessage -fuzztime=30s ./pkg/proxy
 - **Container resource limits**: `MemoryLimitBytes`, `CPUShares`, and `ReadOnlyRootfs` fields on `sandbox.Config` are reserved for future Linux cgroup/container driver integration.
 
 ---
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities privately.
 
 ## License
 
