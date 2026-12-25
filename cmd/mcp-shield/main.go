@@ -21,6 +21,7 @@ import (
 	"github.com/aloksinghal/shimproxy/pkg/audit"
 	"github.com/aloksinghal/shimproxy/pkg/boundary"
 	"github.com/aloksinghal/shimproxy/pkg/integrity"
+	"github.com/aloksinghal/shimproxy/pkg/policy"
 	"github.com/aloksinghal/shimproxy/pkg/proxy"
 	"github.com/aloksinghal/shimproxy/pkg/sandbox"
 	"github.com/aloksinghal/shimproxy/pkg/transport"
@@ -61,6 +62,18 @@ func (l *TrafficLogger) Log(direction string, data []byte, note string) {
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "serve":
+			runServe(os.Args[2:])
+			return
+		case "bridge":
+			runBridge(os.Args[2:])
+			return
+		case "wrap":
+			runWrap(os.Args[2:])
+			return
+		case "unwrap":
+			runUnwrap(os.Args[2:])
+			return
 		case "jail":
 			runJail(os.Args[2:])
 			return
@@ -111,7 +124,11 @@ func main() {
 	flag.BoolVar(&dockerAllowNetwork, "docker-allow-network", false, "Allow Docker container networking instead of enforcing --network none")
 	flag.StringVar(&dockerAllowMounts, "docker-allow-mounts", "", "Comma-separated host directories allowed for Docker bind mounts")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [flags] -- <upstream-command> [args...]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s serve [-config shimproxy.json | -upstream URL] [flags]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s bridge [flags] (stdio-to-remote Streamable HTTP bridge)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s wrap [-file path] [-audit-log path] (auto-wrap MCP client configs)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s unwrap [-file path] (restore MCP client configs from .bak)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s [flags] -- <upstream-command> [args...] (local stdio proxy)\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "       %s pin [flags] -- <upstream-command> [args...] (generate cryptographic ServerPin)\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "       %s keygen [flags] (generate Ed25519 keypair)\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "       %s jail [flags] -- <command> [args...] (kernel Seatbelt jail)\n\nFlags:\n", os.Args[0])
@@ -253,6 +270,16 @@ func main() {
 		_, _ = io.Copy(os.Stderr, proc.Stderr())
 	}()
 
+	clientTransport := transport.NewStdioTransport(os.Stdin, os.Stdout, maxSize)
+	upstreamTransport := sandbox.NewTransport(proc, maxSize)
+
+	var elicitBridge *policy.ElicitationBridge
+	if gateDestructive {
+		elicitBridge = policy.NewElicitationBridge(func(pCtx context.Context, payload []byte) error {
+			return clientTransport.WriteMessage(pCtx, payload)
+		}, 30*time.Second)
+	}
+
 	mediator := proxy.NewMediator(proxy.Options{
 		Boundary:                 wsBoundary,
 		PinValidator:             pinValidator,
@@ -261,17 +288,17 @@ func main() {
 		RequireSignature:         requireSignature,
 		EnforceDestructiveGating: gateDestructive,
 		WrapUntrustedOutputs:     wrapUntrusted,
+		Prompter:                 elicitBridge,
 		AuditLogger:              auditLogger,
 	})
-
-	clientTransport := transport.NewStdioTransport(os.Stdin, os.Stdout, maxSize)
-	upstreamTransport := sandbox.NewTransport(proc, maxSize)
 
 	errChan := make(chan error, 2)
 
 	// Forward client (Antigravity) -> upstream MCP server
 	go func() {
 		defer proc.Stdin().Close()
+		var inFlight sync.WaitGroup
+		defer inFlight.Wait()
 		for {
 			msg, err := clientTransport.ReadMessage(ctx)
 			if err != nil {
@@ -299,23 +326,42 @@ func main() {
 				return
 			}
 
-			forwardMsg, errResp := mediator.InspectClientMessage(ctx, msg)
-			if errResp != nil {
-				if trafficLogger != nil {
-					trafficLogger.Log("BLOCKED_POLICY", errResp, "")
-				}
-				_ = clientTransport.WriteMessage(ctx, errResp)
+			// Deliver client replies belonging to pending elicitation/create prompts.
+			if elicitBridge != nil && elicitBridge.ResolveResponse(msg) {
 				continue
 			}
 
-			if trafficLogger != nil {
-				trafficLogger.Log("CLIENT -> SERVER", forwardMsg, "")
+			dispatch := func(raw []byte) {
+				forwardMsg, errResp := mediator.InspectClientMessage(ctx, raw)
+				if errResp != nil {
+					if trafficLogger != nil {
+						trafficLogger.Log("BLOCKED_POLICY", errResp, "")
+					}
+					_ = clientTransport.WriteMessage(ctx, errResp)
+					return
+				}
+
+				if trafficLogger != nil {
+					trafficLogger.Log("CLIENT -> SERVER", forwardMsg, "")
+				}
+
+				if err := upstreamTransport.WriteMessage(ctx, forwardMsg); err != nil {
+					select {
+					case errChan <- fmt.Errorf("upstream write error: %w", err):
+					default:
+					}
+				}
 			}
 
-			if err := upstreamTransport.WriteMessage(ctx, forwardMsg); err != nil {
-				errChan <- fmt.Errorf("upstream write error: %w", err)
-				return
+			if elicitBridge != nil {
+				inFlight.Add(1)
+				go func(raw []byte) {
+					defer inFlight.Done()
+					dispatch(raw)
+				}(msg)
+				continue
 			}
+			dispatch(msg)
 		}
 	}()
 

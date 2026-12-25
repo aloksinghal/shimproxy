@@ -24,6 +24,11 @@ type DockerPolicy struct {
 	// StrictReject causes SanitizeDockerArgs to fail closed with an error
 	// instead of silently stripping dangerous flags.
 	StrictReject bool
+
+	// Resource hardening flags injected on container run/create when set.
+	MemoryLimitBytes int64
+	CPUShares        int64
+	ReadOnlyRootfs   bool
 }
 
 // IsContainerCommand reports whether path invokes a Docker-compatible container CLI.
@@ -73,6 +78,17 @@ func SanitizeDockerArgs(args []string, policy DockerPolicy) (sanitized []string,
 	if (subcmd == "run" || subcmd == "create") && !policy.AllowNetwork {
 		out = append(out, "--network", "none")
 		networkInjected = true
+	}
+	if subcmd == "run" || subcmd == "create" {
+		if policy.ReadOnlyRootfs {
+			out = append(out, "--read-only")
+		}
+		if policy.MemoryLimitBytes > 0 {
+			out = append(out, "--memory", fmt.Sprintf("%d", policy.MemoryLimitBytes))
+		}
+		if policy.CPUShares > 0 {
+			out = append(out, "--cpu-shares", fmt.Sprintf("%d", policy.CPUShares))
+		}
 	}
 
 	// Flags that consume the next argument as a value (so we don't mistake their

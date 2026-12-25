@@ -104,3 +104,20 @@ func TestSanitizeDockerArgs_StrictReject(t *testing.T) {
 		t.Errorf("expected ErrDangerousDockerFlag, got: %v", err)
 	}
 }
+
+func TestSanitizeDockerArgs_InjectsResourceLimits(t *testing.T) {
+	sanitized, _, err := SanitizeDockerArgs([]string{"run", "--rm", "alpine"}, DockerPolicy{
+		ReadOnlyRootfs:   true,
+		MemoryLimitBytes: 256 * 1024 * 1024,
+		CPUShares:        512,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	joined := strings.Join(sanitized, " ")
+	for _, want := range []string{"--network none", "--read-only", "--memory 268435456", "--cpu-shares 512"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q in sanitized args, got: %q", want, joined)
+		}
+	}
+}

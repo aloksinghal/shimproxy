@@ -4,9 +4,9 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/aloksinghal/shimproxy.svg)](https://pkg.go.dev/github.com/aloksinghal/shimproxy)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Security and isolation proxy for Model Context Protocol (MCP) servers written in Go.
+Security and isolation proxy for **remote** (Streamable HTTP) and local (stdio) Model Context Protocol (MCP) servers written in Go.
 
-`mcp-shield` sits between an MCP client (such as Antigravity, Cursor, or Claude Desktop) and upstream stdio or containerized MCP servers, enforcing strict transport bounds, OS-pinned workspace confinement, environment scrubbing, container flag sanitization, cryptographic tool pinning, fail-closed destructive gating, untrusted-output wrapping, and structured NDJSON audit logging.
+`mcp-shield` sits between an MCP client (such as Antigravity, Cursor, or Claude Desktop) and upstream MCP servers, enforcing SSRF protection & host allowlisting, outbound credential injection (never leaked to the agent), strict transport bounds, OS-pinned workspace confinement, cryptographic tool pinning, fail-closed destructive gating, untrusted-output wrapping, and structured NDJSON audit logging.
 
 ---
 
@@ -14,6 +14,7 @@ Security and isolation proxy for Model Context Protocol (MCP) servers written in
 
 | Layer | Package | Protections |
 | :--- | :--- | :--- |
+| **Remote Proxy & SSRF Guard** | `pkg/remote` | Streamable HTTP reverse proxy (`serve`) and stdio-to-remote bridge (`bridge`) supporting JSON and SSE (`text/event-stream`). Enforces `https://`, host allowlists (`*.example.com`), dial-time IP validation (blocks loopback, RFC1918, `169.254.169.254` metadata, IPv6 link-local, CGNAT, and DNS rebinding), redirect re-validation, and outbound Bearer/custom header injection from env/files. |
 | **Transport Boundary** | `pkg/transport` | Bounded JSON-RPC stdio framing (`-max-size`, default 4 MB), strict `utf8.Valid` validation before unmarshaling, early `-32700 Parse error` recovery without crashing, mutex-protected writes. |
 | **Workspace Confinement** | `pkg/boundary` | FD-pinned `os.OpenRoot` validation eliminating APFS symlink TOCTOU races and path-alias escapes; recursive inspection of nested tool arguments and `file://` URIs; case-insensitive write-protection for `.git/hooks`, `.git/config`, `.vscode/`, `.mcp.json`, `.agents/`, and `.env*`. |
 | **Subprocess & Container Isolation** | `pkg/sandbox` | Process-group isolation (`Setpgid: true`) with `SIGTERM` → `SIGKILL` escalation; strict `cmd.Env` allowlist scrubbing host secrets/OAuth tokens by default; automatic Docker/Podman/nerdctl sanitization enforcing `--network none` and stripping `--privileged`, socket mounts (`docker.sock`), `--cap-add`, `--pid=host`, and unauthorized host binds. |
@@ -40,7 +41,46 @@ go build -o bin/mcp-shield ./cmd/mcp-shield
 
 ## Quick Start
 
-### 1. Wrap an MCP Server in `mcp_config.json`
+For full developer-laptop and production deployment instructions, see **[GUIDE.md](GUIDE.md)**.
+
+### 1. Remote MCP Reverse Proxy (`serve`)
+
+Expose a hardened local Streamable HTTP endpoint (`http://127.0.0.1:8080/mcp`) fronting a remote MCP server with SSRF protection, host allowlisting, and outbound Bearer token injection:
+
+```bash
+export REMOTE_MCP_TOKEN="your-secret-token"
+
+./bin/mcp-shield serve \
+  -listen 127.0.0.1:8080 \
+  -upstream https://mcp.example.com/mcp \
+  -allow-hosts mcp.example.com \
+  -auth-token-env REMOTE_MCP_TOKEN \
+  -audit-log ./mcp-shield-audit.ndjson
+```
+
+### 2. Stdio-to-Remote Bridge (`bridge`)
+
+Connect stdio-only MCP clients (like Antigravity or Claude Desktop) to a remote Streamable HTTP MCP server without exposing API tokens to the agent:
+
+```json
+{
+  "mcpServers": {
+    "remote-api": {
+      "command": "/path/to/bin/mcp-shield",
+      "args": [
+        "bridge",
+        "-upstream", "https://mcp.example.com/mcp",
+        "-allow-hosts", "mcp.example.com",
+        "-auth-token-env", "REMOTE_MCP_TOKEN",
+        "-header-env", "X-API-Key=REMOTE_API_KEY",
+        "-audit-log", "/path/to/mcp-shield-audit.ndjson"
+      ]
+    }
+  }
+}
+```
+
+### 3. Wrap a Local Stdio MCP Server in `mcp_config.json`
 
 ```json
 {
@@ -90,11 +130,21 @@ Run an arbitrary command or shell confined to a workspace directory at the macOS
 ## CLI Reference
 
 ```text
-Usage: mcp-shield [flags] -- <upstream-command> [args...]
+Usage: mcp-shield serve [flags] (Streamable HTTP reverse proxy for remote MCP servers)
+       mcp-shield bridge [flags] (stdio-to-remote Streamable HTTP bridge)
+       mcp-shield [flags] -- <upstream-command> [args...] (local stdio proxy)
        mcp-shield pin [flags] -- <upstream-command> [args...]
        mcp-shield keygen [flags]
        mcp-shield jail [flags] -- <command> [args...]
 ```
+
+Key flags for `serve` / `bridge`:
+- `-upstream` — Target remote Streamable HTTP MCP URL (`https://...` required by default).
+- `-listen` / `-path` — Local bind address (default `127.0.0.1:8080`) and endpoint path (default `/mcp`) for `serve`.
+- `-allow-hosts` — Comma-separated upstream host allowlist (exact or `*.example.com`).
+- `-auth-token-env` / `-auth-token-file` — Inject outbound `Authorization: Bearer ...` without exposing it to the client.
+- `-header-env` — Comma-separated `Header=ENV_VAR` pairs injected on outbound requests.
+- `-allow-insecure-http` / `-allow-private-ips` — Opt-in overrides for local development/testing only.
 
 Key flags for `mcp-shield`:
 - `-workspace` — Comma-separated workspace root(s) for `os.OpenRoot` confinement and `.git/hooks` write-protection.
@@ -122,7 +172,8 @@ go test -fuzz=FuzzInspectClientMessage -fuzztime=30s ./pkg/proxy
 
 ## Current Scope & Limitations (`v0.1.0`)
 
-- **Stdio transport only**: Streamable HTTP proxying is not yet implemented.
+- **Remote & local transports**: Supports Streamable HTTP (`serve` / `bridge`, JSON and SSE) and local `stdio` proxying.
+- **No inbound proxy auth yet**: `serve` binds to `127.0.0.1:8080` by default; inbound client Bearer/API-key auth is not yet implemented.
 - **macOS Seatbelt `jail`**: `mcp-shield jail` uses macOS `sandbox-exec`; Linux/Windows fall back to stubbed `ApplySeatbelt` errors.
 - **Destructive gating (`-gate-destructive`)**: Fails closed on destructive or unannotated tools whenever the MCP client lacks `elicitation` support; live `elicitation/create` prompt forwarding in `cmd/mcp-shield` is not yet wired.
 - **Container resource limits**: `MemoryLimitBytes`, `CPUShares`, and `ReadOnlyRootfs` fields on `sandbox.Config` are reserved for future Linux cgroup/container driver integration.

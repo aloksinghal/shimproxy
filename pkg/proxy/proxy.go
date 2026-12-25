@@ -28,10 +28,14 @@ type Options struct {
 	AuditLogger              *audit.Logger
 }
 
-type pendingCall struct {
-	method   string
-	toolName string
+// PendingCall holds per-request correlation state returned by InspectClientCall
+// so concurrent HTTP handlers can correlate responses without colliding on JSON-RPC IDs.
+type PendingCall struct {
+	Method   string
+	ToolName string
 }
+
+type pendingCall = PendingCall
 
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -75,6 +79,26 @@ func (m *Mediator) Registry() *integrity.ImmutableToolRegistry {
 // before forwarding it to the upstream MCP server. If errResp is non-nil, the
 // request is denied and errResp must be sent back to the client instead of forwarding.
 func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forward []byte, errResp []byte) {
+	forward, errResp, call := m.InspectClientCall(ctx, raw)
+	if errResp != nil || call.Method == "" {
+		return forward, errResp
+	}
+	var msg struct {
+		ID json.RawMessage `json:"id,omitempty"`
+	}
+	_ = json.Unmarshal(raw, &msg)
+	idKey := string(msg.ID)
+	if idKey != "" && idKey != "null" {
+		m.mu.Lock()
+		m.pending[idKey] = call
+		m.mu.Unlock()
+	}
+	return forward, nil
+}
+
+// InspectClientCall evaluates an inbound JSON-RPC message and returns a
+// request-scoped PendingCall for race-free correlation in HTTP proxies.
+func (m *Mediator) InspectClientCall(ctx context.Context, raw []byte) (forward []byte, errResp []byte, call PendingCall) {
 	var msg rpcMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		m.auditLog(audit.Record{
@@ -82,12 +106,11 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 			Decision: audit.DecisionDeny,
 			Reason:   err.Error(),
 		})
-		return nil, mustMarshalError(nil, transport.CodeParseError, "Parse error", err.Error())
+		return nil, mustMarshalError(nil, transport.CodeParseError, "Parse error", err.Error()), PendingCall{}
 	}
 
 	if msg.Method == "" {
-		// Response or notification without method; pass through
-		return raw, nil
+		return raw, nil, PendingCall{}
 	}
 
 	if msg.Method == "initialize" {
@@ -97,10 +120,10 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 		m.mu.Unlock()
 	}
 
-	idKey := string(msg.ID)
 	var toolName string
 
 	if msg.Method == "tools/call" {
+		callerID, _ := audit.IdentityFromContext(ctx)
 		var callParams struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -108,11 +131,13 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 		if err := json.Unmarshal(msg.Params, &callParams); err != nil || callParams.Name == "" {
 			m.auditLog(audit.Record{
 				RequestID: decodeID(msg.ID),
+				Principal: callerID.Subject,
+				Roles:     callerID.Roles,
 				Method:    msg.Method,
 				Decision:  audit.DecisionDeny,
 				Reason:    "invalid tools/call parameters",
 			})
-			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeInvalidParams, "Invalid params", "malformed tools/call parameters")
+			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeInvalidParams, "Invalid params", "malformed tools/call parameters"), PendingCall{}
 		}
 		toolName = callParams.Name
 
@@ -130,13 +155,15 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 			reason := fmt.Sprintf("tool %q is not in vetted immutable registry", toolName)
 			m.auditLog(audit.Record{
 				RequestID: decodeID(msg.ID),
+				Principal: callerID.Subject,
+				Roles:     callerID.Roles,
 				Method:    msg.Method,
 				Tool:      toolName,
 				Target:    targetSummary,
 				Decision:  audit.DecisionDeny,
 				Reason:    reason,
 			})
-			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security policy denied", reason)
+			return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security policy denied", reason), PendingCall{}
 		}
 		if !found {
 			def = integrity.ToolDefinition{Name: toolName}
@@ -149,6 +176,8 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 				if _, _, err := m.opts.Boundary.Validate(target, op); err != nil {
 					m.auditLog(audit.Record{
 						RequestID: decodeID(msg.ID),
+						Principal: callerID.Subject,
+						Roles:     callerID.Roles,
 						Method:    msg.Method,
 						Tool:      toolName,
 						Target:    target,
@@ -156,7 +185,7 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 						Reason:    err.Error(),
 						ToolHash:  toolHash,
 					})
-					return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security boundary violation", err.Error())
+					return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Security boundary violation", err.Error()), PendingCall{}
 				}
 			}
 		}
@@ -166,6 +195,8 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 			if err := policy.EvaluateToolCall(ctx, def, callParams.Arguments, caps, m.opts.Prompter); err != nil {
 				m.auditLog(audit.Record{
 					RequestID: decodeID(msg.ID),
+					Principal: callerID.Subject,
+					Roles:     callerID.Roles,
 					Method:    msg.Method,
 					Tool:      toolName,
 					Target:    targetSummary,
@@ -173,12 +204,14 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 					Reason:    err.Error(),
 					ToolHash:  toolHash,
 				})
-				return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Destructive action denied", err.Error())
+				return nil, mustMarshalError(decodeID(msg.ID), transport.CodeSecurityDenied, "Destructive action denied", err.Error()), PendingCall{}
 			}
 		}
 
 		m.auditLog(audit.Record{
 			RequestID: decodeID(msg.ID),
+			Principal: callerID.Subject,
+			Roles:     callerID.Roles,
 			Method:    msg.Method,
 			Tool:      toolName,
 			Target:    targetSummary,
@@ -188,21 +221,15 @@ func (m *Mediator) InspectClientMessage(ctx context.Context, raw []byte) (forwar
 		})
 	}
 
-	if idKey != "" && idKey != "null" {
-		m.mu.Lock()
-		m.pending[idKey] = pendingCall{
-			method:   msg.Method,
-			toolName: toolName,
-		}
-		m.mu.Unlock()
+	return raw, nil, PendingCall{
+		Method:   msg.Method,
+		ToolName: toolName,
 	}
-
-	return raw, nil
 }
 
 // InspectServerMessage evaluates an outbound JSON-RPC message from the upstream
 // MCP server before forwarding it to the client.
-func (m *Mediator) InspectServerMessage(_ context.Context, raw []byte) []byte {
+func (m *Mediator) InspectServerMessage(ctx context.Context, raw []byte) []byte {
 	var msg rpcMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return raw
@@ -220,12 +247,26 @@ func (m *Mediator) InspectServerMessage(_ context.Context, raw []byte) []byte {
 		m.mu.Unlock()
 	}
 
-	if !hasPending || len(msg.Error) > 0 && string(msg.Error) != "null" {
+	if !hasPending {
+		return raw
+	}
+	return m.InspectServerCall(ctx, p, raw)
+}
+
+// InspectServerCall evaluates an upstream response using an explicit per-request
+// PendingCall instead of the shared pending map.
+func (m *Mediator) InspectServerCall(_ context.Context, p PendingCall, raw []byte) []byte {
+	var msg rpcMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return raw
+	}
+
+	if len(msg.Error) > 0 && string(msg.Error) != "null" {
 		return raw
 	}
 
 	// Verify cryptographic pin manifest and freeze tool registry on tools/list
-	if p.method == "tools/list" && len(msg.Result) > 0 {
+	if p.Method == "tools/list" && len(msg.Result) > 0 {
 		var listRes struct {
 			Tools []integrity.ToolDefinition `json:"tools"`
 		}
@@ -265,8 +306,8 @@ func (m *Mediator) InspectServerMessage(_ context.Context, raw []byte) []byte {
 	}
 
 	// Wrap tools/call outputs as untrusted data to blunt indirect prompt injection
-	if p.method == "tools/call" && len(msg.Result) > 0 && m.opts.WrapUntrustedOutputs {
-		wrapped, err := policy.WrapToolResult(p.toolName, msg.Result)
+	if p.Method == "tools/call" && len(msg.Result) > 0 && m.opts.WrapUntrustedOutputs {
+		wrapped, err := policy.WrapToolResult(p.ToolName, msg.Result)
 		if err == nil {
 			msg.Result = wrapped
 			if updated, mErr := json.Marshal(msg); mErr == nil {

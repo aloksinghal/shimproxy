@@ -66,7 +66,17 @@ func (r *UnixRunner) Start(ctx context.Context, cfg Config) (Process, error) {
 
 	args := cfg.Args
 	if IsContainerCommand(cfg.Path) && !cfg.DisableDockerSanitization {
-		sanitized, _, err := SanitizeDockerArgs(args, cfg.Docker)
+		dockerPolicy := cfg.Docker
+		if dockerPolicy.MemoryLimitBytes == 0 {
+			dockerPolicy.MemoryLimitBytes = cfg.MemoryLimitBytes
+		}
+		if dockerPolicy.CPUShares == 0 {
+			dockerPolicy.CPUShares = cfg.CPUShares
+		}
+		if !dockerPolicy.ReadOnlyRootfs {
+			dockerPolicy.ReadOnlyRootfs = cfg.ReadOnlyRootfs
+		}
+		sanitized, _, err := SanitizeDockerArgs(args, dockerPolicy)
 		if err != nil {
 			return nil, fmt.Errorf("docker flag sanitization failed: %w", err)
 		}
@@ -99,6 +109,12 @@ func (r *UnixRunner) Start(ctx context.Context, cfg Config) (Process, error) {
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start process: %w", err)
+	}
+
+	if err := applyProcessLimits(cmd.Process.Pid, cfg); err != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("failed to apply resource limits: %w", err)
 	}
 
 	proc := &unixProcess{
